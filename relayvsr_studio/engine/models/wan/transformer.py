@@ -17,6 +17,7 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -43,7 +44,6 @@ from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.normalization import FP32LayerNorm
 from diffusers.utils import logging
 from diffusers.utils.torch_utils import maybe_allow_in_graph
-from typing import Any
 
 from relayvsr_studio.engine import backends
 from relayvsr_studio.engine.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention

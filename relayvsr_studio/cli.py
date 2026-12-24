@@ -8,10 +8,24 @@ import logging
 import os
 import sys
 import time
-from pathlib import Path
 
 from . import __version__
 from .paths import SCRATCH_ENV, default_models_dir, scratch_environment
+
+GPU_HELP = "GPU to run on when several are installed: its number or UUID as listed by the probe command (default: CUDA's first GPU)"
+
+
+def _select_gpu(spec: str | None) -> None:
+    """Restrict the process to one card. Must run before CUDA starts, so before the engine is imported."""
+    from .engine import devices
+
+    spec = spec or os.environ.get(devices.SELECTION_ENV)
+    chosen, warning = devices.apply_selection(spec)
+    if warning:
+        sys.stderr.write(f"[gpu] {warning}\n")
+    elif chosen is not None:
+        os.environ[devices.SELECTION_ENV] = chosen.uuid
+        sys.stderr.write(f"[gpu] selected GPU {chosen.index}: {chosen.name}\n")
 
 
 def _add_job_arguments(parser: argparse.ArgumentParser) -> None:
@@ -49,14 +63,16 @@ def _add_job_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-frames", type=int)
     parser.add_argument("--fps", help="Override FPS; required for image directories")
     parser.add_argument("--scratch-dir", default=os.environ.get(SCRATCH_ENV), help="Scratch folder for in-progress encodes, temp files and the Triton cache")
+    parser.add_argument("--gpu", help=GPU_HELP)
 
 
 def cmd_upscale(args: argparse.Namespace) -> int:
     if args.scratch_dir:
         os.environ.update(scratch_environment(args.scratch_dir))  # before torch / triton are imported
+    _select_gpu(args.gpu)
     from .engine.pipeline import Engine, JobCancelled, JobConfig
 
-    data = {k: v for k, v in vars(args).items() if k not in ("command", "func", "verbose")}
+    data = {k: v for k, v in vars(args).items() if k not in ("command", "func", "verbose", "gpu")}
     cfg = JobConfig.from_dict(data)
     state = {"last": 0.0}
 
@@ -84,12 +100,13 @@ def cmd_upscale(args: argparse.Namespace) -> int:
             )
         elif kind == "gpu":
             g = event["gpu"]
-            sys.stderr.write(f"[gpu] {g['name']} ({g['architecture']}), {g['total_gib']} GiB, free {g['free_gib']} GiB, triton={g['triton']}\n")
+            number = "" if g.get("physical_index") is None else f"GPU {g['physical_index']}: "
+            sys.stderr.write(f"[gpu] {number}{g['name']} ({g['architecture']}), {g['total_gib']} GiB, free {g['free_gib']} GiB, triton={g['triton']}\n")
         elif kind == "models":
             sys.stderr.write(f"[models] {event['details']} in {event['load_seconds']}s\n")
         elif kind == "done":
             r = event["result"]
-            sys.stderr.write(f"\n[done] {r['frames']} frames -> {r['output']} in {r['seconds']}s ({r['fps']} fps), peak VRAM {r['peak_vram_gib']} GiB, audio={r['audio']}\n")
+            sys.stderr.write(f"\n[done] {r['frames']} frames -> {r['output']} in {r['seconds']}s ({r['fps']} fps), peak VRAM {r['peak_vram_gib']} GiB, audio={r.get('audio_mode', r['audio'])}\n")
             sys.stderr.write(f"       timings(ms): {r['timings_ms']}\n")
 
     engine = Engine()
@@ -104,11 +121,17 @@ def cmd_upscale(args: argparse.Namespace) -> int:
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
-    from .engine import media
+    _select_gpu(args.gpu)
+    from .engine import devices, media
     from .engine.gpu import gpu_info
 
     info = gpu_info()
-    payload = {"version": __version__, "gpu": info.to_dict(), "encoders": media.available_encoders(args.ffmpeg_path)}
+    payload = {
+        "version": __version__,
+        "gpu": info.to_dict(),  # the card this process would run on
+        "gpus": [gpu.to_dict() for gpu in devices.list_gpus()],  # every card; "index" is what --gpu takes
+        "encoders": media.available_encoders(args.ffmpeg_path),
+    }
     if args.input:
         payload["media"] = media.probe(args.input).to_dict()
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -147,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     p_probe = sub.add_parser("probe", help="Print GPU, encoder and media information as JSON")
     p_probe.add_argument("--input")
     p_probe.add_argument("--ffmpeg-path")
+    p_probe.add_argument("--gpu", help=GPU_HELP)
     p_probe.set_defaults(func=cmd_probe)
 
     p_dl = sub.add_parser("download", help="Download RelayVSR checkpoints from Hugging Face")

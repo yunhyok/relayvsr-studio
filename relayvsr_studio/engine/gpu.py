@@ -12,11 +12,13 @@ and picks the cheapest configuration that fits the currently free VRAM:
 from __future__ import annotations
 
 import logging
+import os
 import platform
 from dataclasses import asdict, dataclass
 
 import torch
 
+from . import devices
 from .geometry import RelayGeometry
 
 log = logging.getLogger(__name__)
@@ -44,6 +46,8 @@ class GpuInfo:
     cuda_version: str = torch.version.cuda or ""
     triton: bool = False
     platform: str = platform.platform()
+    uuid: str = ""  # identifies the physical card ("GPU-...")
+    physical_index: int | None = None  # NVML / nvidia-smi ordinal; ``index`` is the ordinal inside this process
 
     @property
     def architecture(self) -> str:
@@ -75,26 +79,83 @@ class GpuInfo:
         return data
 
 
+_nvml_ordinals: dict[int, int | None] = {}
+
+
+def device_uuid(index: int = 0) -> str:
+    """UUID of CUDA device ``index`` as torch reports it ("" when this build does not expose it)."""
+    try:
+        value = getattr(torch.cuda.get_device_properties(index), "uuid", "")
+    except Exception:  # noqa: BLE001
+        return ""
+    text = str(value or "").strip()
+    return "" if not text.strip("0-") else text
+
+
+def _identify(index: int, gpus: list[devices.PhysicalGpu]) -> devices.PhysicalGpu | None:
+    """The NVML entry that is CUDA device ``index`` of this process."""
+    match = next((gpu for gpu in gpus if devices.same_uuid(gpu.uuid, device_uuid(index))), None)
+    if match is None:  # torch build without UUIDs: trust the UUID this process was restricted to
+        visible = [item.strip() for item in os.environ.get(devices.VISIBLE_ENV, "").split(",") if item.strip()]
+        if index < len(visible) and visible[index].lower().startswith("gpu-"):
+            match = devices.resolve(visible[index], gpus)
+    if match is None:  # last resort: the only card with that model name
+        try:
+            name = torch.cuda.get_device_properties(index).name
+        except Exception:  # noqa: BLE001
+            name = None
+        same_name = [gpu for gpu in gpus if gpu.name == name]
+        if len(same_name) == 1:
+            match = same_name[0]
+    if match is None and len(gpus) == 1:
+        match = gpus[0]  # a single card cannot be confused with another one
+    return match
+
+
+def nvml_ordinal(index: int = 0) -> int | None:
+    """NVML ordinal of CUDA device ``index``, or None when the two cannot be matched.
+
+    The ordinals differ: CUDA lists the fastest card first (and only the cards left visible
+    by ``CUDA_VISIBLE_DEVICES``), NVML lists every card by PCI bus. They are matched by UUID.
+    """
+    if index in _nvml_ordinals:
+        return _nvml_ordinals[index]
+    ordinal = None
+    gpus = devices.list_gpus()
+    if gpus:
+        match = _identify(index, gpus)
+        if match is not None:
+            ordinal = match.index
+        else:
+            log.warning("Could not match CUDA device %d to an NVML device; free VRAM is read through CUDA.", index)
+    _nvml_ordinals[index] = ordinal
+    return ordinal
+
+
 def query_memory(index: int = 0) -> tuple[int, int]:
-    """(free, total) bytes of *physical* VRAM.
+    """(free, total) bytes of *physical* VRAM of CUDA device ``index``.
 
     On Windows (WDDM) ``cudaMemGetInfo`` ignores memory held by other processes and the
     driver silently pages overflow into system RAM, so NVML is preferred: it reports what
-    is really resident. Falls back to torch when NVML is unavailable.
+    is really resident. Falls back to torch when NVML is unavailable or the card cannot be
+    identified there (reading another card's memory would be worse than a rough number).
     """
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
+    ordinal = nvml_ordinal(index)
+    if ordinal is not None:
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(index)
-            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            return int(info.free), int(info.total)
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - optional dependency / unsupported platform
-        free, total = torch.cuda.mem_get_info(index)
-        return int(free), int(total)
+            import pynvml
+
+            pynvml.nvmlInit()
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(ordinal)
+                info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                return int(info.free), int(info.total)
+            finally:
+                pynvml.nvmlShutdown()
+        except Exception:  # noqa: BLE001 - optional dependency / unsupported platform
+            pass
+    free, total = torch.cuda.mem_get_info(index)
+    return int(free), int(total)
 
 
 def _relocate(tensors: list[torch.Tensor], storage) -> None:
@@ -170,6 +231,10 @@ def gpu_info(index: int = 0, probe_triton: bool = True) -> GpuInfo:
         from . import backends
 
         triton = backends.triton_available(torch.device("cuda", index))
+    ordinal = nvml_ordinal(index)
+    uuid = device_uuid(index)
+    if ordinal is not None:
+        uuid = next((gpu.uuid for gpu in devices.list_gpus() if gpu.index == ordinal), uuid)
     return GpuInfo(
         available=True,
         name=props.name,
@@ -179,6 +244,8 @@ def gpu_info(index: int = 0, probe_triton: bool = True) -> GpuInfo:
         free_bytes=free,
         driver=driver,
         triton=triton,
+        uuid=uuid,
+        physical_index=ordinal,
     )
 
 
@@ -336,4 +403,18 @@ def apply_runtime_tuning(info: GpuInfo) -> dict:
     return applied
 
 
-__all__ = ["GpuInfo", "MemoryPlan", "apply_runtime_tuning", "estimate_bytes", "gpu_info", "held_bytes", "kv_bytes_per_token", "plan_memory", "query_memory", "release_vram", "restore_vram"]
+__all__ = [
+    "GpuInfo",
+    "MemoryPlan",
+    "apply_runtime_tuning",
+    "device_uuid",
+    "estimate_bytes",
+    "gpu_info",
+    "held_bytes",
+    "kv_bytes_per_token",
+    "nvml_ordinal",
+    "plan_memory",
+    "query_memory",
+    "release_vram",
+    "restore_vram",
+]

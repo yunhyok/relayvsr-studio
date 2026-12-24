@@ -36,6 +36,7 @@ def logs_dir() -> Path:
 
 SCRATCH_ENV = "RELAYVSR_SCRATCH"
 SCRATCH_FOLDER = "RelayVSR-scratch"
+GPU_ENV = "RELAYVSR_GPU"  # NVML index or UUID of the card the engine runs on (see engine/devices.py)
 
 
 def scratch_root(folder: str | os.PathLike | None = None) -> Path | None:
@@ -96,6 +97,30 @@ def clean_scratch(folder: str | os.PathLike | None, max_age_hours: float = 24.0)
     return removed
 
 
+def clean_previews(max_age_hours: float = 24.0) -> int:
+    """Delete preview folders a crashed session left in the application folder (used when no scratch folder is set)."""
+    import shutil
+    import time
+
+    base = app_home() / "previews"
+    removed = 0
+    if not base.is_dir():
+        return removed
+    cutoff = time.time() - max_age_hours * 3600
+    for entry in base.iterdir():
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
@@ -108,9 +133,11 @@ def bundle_dir() -> Path:
 
 
 __all__ = [
+    "GPU_ENV",
     "SCRATCH_ENV",
     "app_home",
     "bundle_dir",
+    "clean_previews",
     "clean_scratch",
     "default_env_dir",
     "default_models_dir",

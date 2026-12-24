@@ -69,20 +69,22 @@ def test_worker_probe_roundtrip():
             obj = json.loads(line)
             seen.append(obj["type"])
             if obj["type"] in ("probe", "error"):
+                assert obj["type"] == "probe" and obj["id"] == 1, obj
+                assert "encoders" in obj and isinstance(obj["gpus"], list)
                 if has_cuda:
-                    assert obj["type"] == "probe", obj
-                    assert "gpu" in obj and "encoders" in obj
-                else:  # CPU-only machine: the worker must answer with a clear error, not crash
-                    assert obj["type"] == "error" and obj["id"] == 1 and "No CUDA GPU" in obj["message"], obj
+                    assert obj["gpu"]["available"] and obj["gpu"]["name"]
+                else:  # CPU-only machine: a clear answer instead of a crash, and the GUI can still show the card list
+                    assert obj["gpu"] == {"available": False} and "No CUDA GPU" in obj["error"], obj
                 break
-        assert "hello" in seen and ("probe" if has_cuda else "error") in seen
+        assert "hello" in seen and "probe" in seen
         for cmd, reply in (("pause", "paused"), ("resume", "resumed")):
             process.stdin.write(json.dumps({"cmd": cmd, "id": 2}) + "\n")
             process.stdin.flush()
             assert json.loads(process.stdout.readline())["type"] == reply
         process.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
         process.stdin.flush()
-        process.wait(timeout=30)
+        assert json.loads(process.stdout.readline())["type"] == "bye"
+        assert process.wait(timeout=30) == 0
     finally:
         if process.poll() is None:
             process.kill()
