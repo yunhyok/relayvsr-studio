@@ -33,7 +33,10 @@ RelayVSR Studio wraps the official inference code in a Windows application and a
 | **Triton fused local-attention kernels on Windows** (triton-windows) with an exact **SDPA fallback** | speed with Triton, portability without |
 | NVML-based VRAM planner | avoids the silent WDDM system-memory fallback that makes CUDA crawl on Windows |
 | PySide6 GUI: queue, drag & drop, before/after previews, progress/ETA/VRAM, Korean/English | |
-| Encoders: libx264 / libx265 / NVENC (H.264, HEVC, AV1), CRF control, audio stream copy | |
+| **GPU selection** when several NVIDIA cards are installed (GUI and `--gpu`) | run on the card you choose, leave the other one free |
+| Encoders: libx264 / libx265 / NVENC (H.264, HEVC, AV1), CRF control | |
+| Source audio is copied; codecs MP4 cannot hold (WMA, PCM ...) are converted to AAC | the output never loses its sound silently |
+| Display rotation, pixel aspect ratio and colour matrix of the source are honoured; outputs carry BT.709 / BT.601 tags | phone clips stay upright, DVD material keeps its shape, colours match the source in every player |
 | Output size presets (native, fit 1080p/1440p/4K, custom width), detail-strength control | |
 | Installer that keeps the GUI small; PyTorch CUDA 12.8 + Triton are installed on first run | GitHub release assets stay under 100 MB |
 
@@ -64,6 +67,30 @@ memory; only the ~0.7 GB CUDA context stays), so other programs can use the GPU.
 takes the VRAM back and then continues; if it is not free yet, the job waits until it is.
 
 The app never bundles the model weights; they are downloaded from Hugging Face on demand.
+
+### Several GPUs
+
+When more than one NVIDIA card is installed, a **GPU** list appears above the model selection:
+*Auto* (the card CUDA lists first, normally the fastest) or one specific card. The choice is
+remembered. Changing it restarts the engine; during a running job it takes effect afterwards. The
+engine process is restricted to the chosen card (`CUDA_VISIBLE_DEVICES=GPU-<uuid>`), so the other
+card stays completely free, and the VRAM planner reads the free memory of exactly that card.
+On the command line use `--gpu <number|UUID>`; `probe` lists the cards with their numbers.
+
+### What happens to the picture and the sound
+
+* **Rotation**: clips recorded upright on a phone are stored sideways with a rotation flag. The
+  frames are turned before upscaling and the output is written upright.
+* **Pixel aspect ratio**: anamorphic sources (DVD: 720x480 shown as 16:9 or 4:3) keep their shape.
+* **Colour**: the source is converted with the matrix it declares (BT.709 for untagged HD, BT.601
+  for untagged SD). HD outputs are written as BT.709, SD outputs as BT.601, and tagged accordingly.
+  HDR sources (PQ / HLG) are processed as SDR and look flat; a warning is logged.
+* **Audio**: all audio streams are copied and kept in sync, also for sources that do not start at
+  time zero (`.ts`, `.mts`, `.m2ts`, `.mpg`) and for a frame range. Codecs the output container
+  cannot hold in a playable way (WMA, PCM and Vorbis in MP4 ...) are converted to AAC; the job
+  result and the log say so. Use an `.mkv` output on the command line to keep such audio untouched.
+* If the output file cannot be replaced because another program has it open, the result is saved
+  as `name_1.mp4` instead of being lost.
 
 ### Scratch disk
 
@@ -113,8 +140,8 @@ The managed environment also provides a CLI (useful for scripting):
 python -m relayvsr_studio.cli upscale -i clip.mp4 -o clip_4k.mp4 --scale 2 --codec hevc_nvenc --crf 20 --prefer low_vram
 ```
 
-Other commands: `probe` (GPU / encoder / media info as JSON), `download --scale 2|4`,
-`gui`. Run `python -m relayvsr_studio.cli upscale -h` for all options (tiling, FP8, offload,
+Other commands: `probe` (GPUs / encoders / media info as JSON), `download --scale 2|4`,
+`gui`. Run `python -m relayvsr_studio.cli upscale -h` for all options (GPU, tiling, FP8, offload,
 KV window, keyframe interval, detail strength, frame ranges, image sequences, PNG output).
 
 ## Building from source
@@ -130,9 +157,15 @@ python -m relayvsr_studio.app.main        # GUI (uses the current interpreter as
 pytest -q                                 # unit tests incl. Triton-vs-SDPA equivalence on GPU
 ```
 
+The tests run without a GPU: media I/O is exercised with clips generated on the fly, the job
+pipeline with a stand-in for the models, and the window (offscreen) against a stand-in engine
+process. Tests that need CUDA are skipped on other machines.
+
 Installer: `powershell -ExecutionPolicy Bypass -File installer\build.ps1` (needs Inno Setup 6)
 produces `build\installer\RelayVSR-Studio-Setup-<version>.exe`. The GitHub Actions workflow
-builds the same artifact for every `v*` tag.
+builds the same artifact for every `v*` tag, after the tests have passed, and starts the frozen
+application once without a display (`"RelayVSR Studio.exe" --self-test report.txt`) to catch a
+bundle that cannot start.
 
 ## Project layout
 
@@ -144,9 +177,10 @@ relayvsr_studio/
     backends.py      Triton / tiled-SDPA local attention selection
     quant.py         FP8 weight-only linear layers
     offload.py       CPU block offload with prefetch
+    devices.py       GPU enumeration and selection (NVML, CUDA_VISIBLE_DEVICES by UUID)
     gpu.py           GPU detection, NVML memory, VRAM planner, presets
     runtime/         streaming schedule (keyframes + Flash decode), tiling
-    media.py         PyAV decode/encode, NVENC via PyAV or external ffmpeg, audio remux
+    media.py         PyAV decode/encode (rotation, aspect, colour), NVENC, audio remux / AAC conversion
     pipeline.py      job orchestration, previews, progress
     worker.py        JSON-lines protocol used by the GUI
   app/               PySide6 GUI (queue, settings, environment dialog, i18n)
@@ -184,6 +218,8 @@ Yao, Haoran Li and Zhibo Chen; the SDPA fallback follows LightX2V. See
 * NVML 기반 VRAM 플래너(다른 앱이 VRAM을 쓰는 상황을 반영, WDDM 시스템 메모리 폴백 회피)
 * 4배(`kopper/RelayVSR`)·2배(`lightx2v/RelayVSR_X2`) 모델, 출력 크기 프리셋, NVENC 인코딩, 오디오 복사
 * 한국어/영어 GUI, 작업 대기열, 드래그 앤 드롭, 입력/출력 미리보기, 진행률·ETA·VRAM 표시
+* NVIDIA 카드가 2개 이상이면 **실행할 GPU 선택**(GUI 목록, 명령줄 `--gpu`)
+* 원본의 회전 정보·화소 종횡비·색 행렬을 반영하고 출력에 BT.709/BT.601 태그 기록, MP4에 담을 수 없는 오디오는 AAC로 변환
 
 ### 설치와 사용
 
@@ -202,6 +238,21 @@ Yao, Haoran Li and Zhibo Chen; the SDPA fallback follows LightX2V. See
 `<폴더>\RelayVSR-scratch` 아래에 기록합니다. 완성된 동영상은 출력 폴더로 옮겨집니다. 시스템
 드라이브 여유 공간이 부족할 때 다른 드라이브를 지정하세요. 비워 두면 기존 방식(출력 파일 옆,
 사용자 프로필)으로 동작합니다. 명령줄에서는 `--scratch-dir` 또는 환경 변수 `RELAYVSR_SCRATCH`를 씁니다.
+
+**GPU 선택**: NVIDIA 카드가 2개 이상 설치되어 있으면 모델 선택 위에 *GPU* 목록이 나타납니다.
+*자동*(CUDA가 첫 번째로 보는 카드, 보통 가장 빠른 카드) 또는 특정 카드를 고를 수 있고 선택은
+저장됩니다. 바꾸면 엔진을 다시 시작하며, 작업 중이면 현재 작업이 끝난 뒤 적용됩니다. 엔진
+프로세스는 고른 카드만 보도록 제한되므로(`CUDA_VISIBLE_DEVICES=GPU-<uuid>`) 다른 카드는 전혀
+쓰지 않고, VRAM 플래너도 그 카드의 여유 메모리를 읽습니다. 명령줄에서는 `--gpu <번호|UUID>`를
+쓰고, 번호는 `probe` 명령의 `gpus` 목록에서 확인합니다.
+
+**화면과 소리 처리**: 세로로 찍은 휴대폰 영상은 회전 정보대로 세워서 처리하고, 아나모픽
+원본(DVD 등)은 화소 종횡비를 유지합니다. 색은 원본이 선언한 행렬(태그가 없으면 HD는 BT.709,
+SD는 BT.601)로 변환하고, 출력은 HD면 BT.709, SD면 BT.601로 기록하며 태그를 답니다. 오디오는
+모든 스트림을 싱크를 맞춰 복사하며(`.ts`/`.mts`/`.m2ts`/`.mpg`처럼 시작 시각이 0이 아닌 원본과
+프레임 범위 지정 포함), MP4에 재생 가능한 형태로 담을 수 없는 코덱(WMA, PCM, Vorbis 등)은 AAC로
+변환하고 그 사실을 결과와 로그에 표시합니다. 출력 파일이 다른 프로그램에서 열려 있어 바꿀 수
+없으면 결과를 버리지 않고 `이름_1.mp4`로 저장합니다.
 
 권장: 480p→1080p/4K는 4배 모델, 720p→1440p와 1080p→4K는 2배 모델. VRAM 전략은 **자동**이
 가장 안전하며, 고급 옵션에서 FP8/BF16, 타일링, 오프로드, Triton/SDPA, 키프레임 간격 등을 바꿀 수 있습니다.
