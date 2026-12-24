@@ -12,10 +12,15 @@ import torch
 
 pytest.importorskip("av")
 
+from conftest import script_command  # noqa: E402
+
 from relayvsr_studio.engine import media  # noqa: E402
 
-FAKE_FFMPEG = str(Path(__file__).with_name("fake_ffmpeg.py"))
-posix_only = pytest.mark.skipif(os.name == "nt", reason="the fake ffmpeg is a script with a shebang line")
+
+@pytest.fixture
+def fake_ffmpeg(tmp_path):
+    """Path of an "ffmpeg" that floods its log and then copies its input or dies (see fake_ffmpeg.py)."""
+    return script_command(Path(__file__).with_name("fake_ffmpeg.py"), tmp_path)
 
 
 def run_with_deadline(function, seconds=20):
@@ -88,12 +93,11 @@ def test_failure_while_finishing_is_reported(tmp_path):
         writer.close()
 
 
-@posix_only
-def test_external_ffmpeg_log_cannot_stall_the_encode(tmp_path, monkeypatch):
+def test_external_ffmpeg_log_cannot_stall_the_encode(tmp_path, monkeypatch, fake_ffmpeg):
     """ffmpeg's stderr is read while encoding; an unread pipe would block ffmpeg and with it the job."""
     monkeypatch.setenv("FAKE_FFMPEG", "ok")
     target = tmp_path / "out.mp4"
-    settings = media.EncodeSettings(codec="h264_nvenc", crf=21, ffmpeg_path=FAKE_FFMPEG, use_external_ffmpeg=True)
+    settings = media.EncodeSettings(codec="h264_nvenc", crf=21, ffmpeg_path=fake_ffmpeg, use_external_ffmpeg=True)
     writer = media.FfmpegPipeWriter(target, Fraction(30000, 1001), settings, audio_source="in.ts", audio_skip=0.25, sample_aspect=Fraction(8, 9))
     frame = torch.zeros((480, 720, 3), dtype=torch.uint8)
 
@@ -112,10 +116,9 @@ def test_external_ffmpeg_log_cannot_stall_the_encode(tmp_path, monkeypatch):
     assert "-movflags +faststart" in joined and "-b:v 0" in joined
 
 
-@posix_only
-def test_external_ffmpeg_failure_carries_its_message(tmp_path, monkeypatch):
+def test_external_ffmpeg_failure_carries_its_message(tmp_path, monkeypatch, fake_ffmpeg):
     monkeypatch.setenv("FAKE_FFMPEG", "die")
-    settings = media.EncodeSettings(codec="h264_nvenc", ffmpeg_path=FAKE_FFMPEG, use_external_ffmpeg=True)
+    settings = media.EncodeSettings(codec="h264_nvenc", ffmpeg_path=fake_ffmpeg, use_external_ffmpeg=True)
     writer = media.FfmpegPipeWriter(tmp_path / "out.mkv", Fraction(24), settings)
     frame = torch.zeros((1080, 1920, 3), dtype=torch.uint8)
 

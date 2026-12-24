@@ -7,12 +7,12 @@ import threading
 from pathlib import Path
 
 import pytest
+from conftest import script_command
 
 from relayvsr_studio.bootstrap import envmgr
 from relayvsr_studio.bootstrap.envmgr import MARKER_NAME, EnvironmentManager, UnsafeEnvironmentError, parse_pins
 
 FAKE_UV = Path(__file__).with_name("fake_uv.py")
-posix_only = pytest.mark.skipif(os.name == "nt", reason="the fake uv is a script with a shebang line")
 
 
 def environment(folder: Path, marker: bool = False) -> Path:
@@ -87,7 +87,11 @@ def fake_uv(tmp_path, monkeypatch):
     """A managed-mode manager whose ``uv`` is the recording stand-in."""
     home = tmp_path / "home"
     (home / "tools").mkdir(parents=True)
-    shutil.copy(FAKE_UV, home / "tools" / "uv")
+    if os.name == "nt":  # a script cannot be named uv.exe: hand out a launcher instead of placing it in tools/
+        launcher = Path(script_command(FAKE_UV, tmp_path))
+        monkeypatch.setattr(EnvironmentManager, "uv_executable", lambda self, download=True, progress=None: launcher)
+    else:
+        shutil.copy(FAKE_UV, home / "tools" / "uv")
     state = tmp_path / "uv-calls.json"
     monkeypatch.setenv("FAKE_UV_STATE", str(state))
     monkeypatch.setattr(EnvironmentManager, "dev_mode", staticmethod(lambda: False))
@@ -95,7 +99,6 @@ def fake_uv(tmp_path, monkeypatch):
     return lambda: json.loads(state.read_text()) if state.exists() else []
 
 
-@posix_only
 def test_install_into_a_new_folder_marks_it(tmp_path, fake_uv):
     target = tmp_path / "engine"
     manager = EnvironmentManager(target)
@@ -109,7 +112,6 @@ def test_install_into_a_new_folder_marks_it(tmp_path, fake_uv):
     assert not target.exists()
 
 
-@posix_only
 def test_install_refuses_a_folder_with_other_files(tmp_path, fake_uv):
     target = tmp_path / "Videos"
     target.mkdir()
@@ -119,7 +121,6 @@ def test_install_refuses_a_folder_with_other_files(tmp_path, fake_uv):
     assert fake_uv() == [] and sorted(p.name for p in target.iterdir()) == ["holiday.mp4"]
 
 
-@posix_only
 def test_upgrade_replaces_only_packages_whose_pin_changed(tmp_path, fake_uv, monkeypatch):
     """The lock moved from the yanked av 18.1.0 to 18.1.1; an upgrade must not reinstall 3.5 GB for that."""
     target = tmp_path / "engine"
@@ -143,7 +144,6 @@ def test_upgrade_replaces_only_packages_whose_pin_changed(tmp_path, fake_uv, mon
     assert [call for call in fake_uv()[before:] if call[:2] == ["pip", "install"]] == []  # already up to date
 
 
-@posix_only
 def test_upgrade_works_offline(tmp_path, fake_uv, monkeypatch):
     target = tmp_path / "engine"
     manager = EnvironmentManager(target)

@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+
   build:
+    needs: test  # no installer from a tree whose tests fail
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +32,20 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File installer/build.ps1 -WorkDir "$env:RUNNER_TEMP\rvs-build" -Python python
           Copy-Item "$env:RUNNER_TEMP\rvs-build\installer\*.exe" -Destination . -Force
+
+      # Start the frozen application once without a display: a bundle with a missing module,
+      # resource or Qt plugin fails here instead of on a user's machine.
+      - name: Self-test of the frozen application
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $exe = "$env:RUNNER_TEMP\rvs-build\dist\RelayVSR Studio\RelayVSR Studio.exe"
+          $report = "$env:RUNNER_TEMP\selftest.txt"
+          $process = Start-Process -FilePath $exe -ArgumentList "--self-test", "`"$report`"" -PassThru
+          if (-not $process.WaitForExit(180000)) { $process.Kill(); throw "self-test did not finish within 3 minutes" }
+          if (Test-Path $report) { Get-Content $report }
+          if ($process.ExitCode -ne 0) { throw "self-test failed (exit code $($process.ExitCode))" }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -47,16 +67,3 @@ jobs:
           $file = Get-ChildItem RelayVSR-Studio-Setup-*.exe | Select-Object -First 1
           if ($assets -contains $file.Name) { Write-Host "asset already attached"; exit 0 }
           gh release upload $tag $file.FullName
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: CPU-only unit tests
-        run: |
-          pip install pytest numpy pillow "av>=17,<19" torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install einops safetensors accelerate "diffusers==0.37.1"
-          python -m pytest -q tests -k "not gpu"
