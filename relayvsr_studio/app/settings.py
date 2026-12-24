@@ -16,6 +16,8 @@ class Settings:
     models_dir: str = str(default_models_dir())
     env_dir: str = str(default_env_dir())
     scratch_dir: str = ""  # "" -> temp files next to the output, caches in the default locations
+    gpu: str = ""  # UUID of the card to run on when several are installed; "" -> CUDA's default card
+    gpu_name: str = ""  # its name, for messages when the card is no longer there
     output_dir: str = ""  # "" -> same folder as the input
     scale: int = 4
     size_mode: str = "native"  # native | fit1080 | fit1440 | fit2160 | width
@@ -52,9 +54,7 @@ class Settings:
         return cls()
 
     def save(self) -> None:
-        path = settings_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_atomically(settings_file(), json.dumps(asdict(self), indent=2, ensure_ascii=False))
 
     def models_path(self) -> Path:
         return Path(self.models_dir) if self.models_dir else default_models_dir()
@@ -64,6 +64,14 @@ class Settings:
 
     def scratch_path(self) -> Path | None:
         return Path(self.scratch_dir) if self.scratch_dir.strip() else None
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Write through a temporary file so a crash never leaves a half-written (unreadable) file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
 
 
 def queue_file() -> Path:
@@ -80,11 +88,7 @@ def load_queue() -> list[str]:
 
 
 def save_queue(paths: list[str]) -> None:
-    path = queue_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(paths, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(temp, path)  # never leave a half-written list behind
+    _write_atomically(queue_file(), json.dumps(paths, indent=2, ensure_ascii=False))
 
 
 __all__ = ["Settings", "load_queue", "queue_file", "save_queue"]

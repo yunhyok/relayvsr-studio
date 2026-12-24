@@ -20,6 +20,8 @@ class WorkerClient(QObject):
     started = Signal()
     stopped = Signal(int)  # exit code (or -1 on crash)
 
+    cancel_timeout_ms = 20000  # a cancelled job that has not ended by then takes the engine process with it
+
     def __init__(self, envmgr: EnvironmentManager, parent: QObject | None = None):
         super().__init__(parent)
         self.envmgr = envmgr
@@ -27,6 +29,7 @@ class WorkerClient(QObject):
         self._buffer = b""
         self._ids = itertools.count(1)
         self._expect_exit = False
+        self._job_id: int | None = None  # the upscale command that has not reported "finished" yet
 
     # ------------------------------------------------------------ lifecycle
     def is_running(self) -> bool:
@@ -50,12 +53,15 @@ class WorkerClient(QObject):
         process.errorOccurred.connect(self._on_error)
         self._buffer = b""
         self._expect_exit = False
+        self._job_id = None
         self.process = process
         process.start()
         if process.waitForStarted(15000):
             self.started.emit()
         else:
             self.log_line.emit(f"Failed to start worker: {process.errorString()}")
+            self.process = None
+            process.deleteLater()
 
     def stop(self, timeout_ms: int = 5000) -> None:
         if not self.is_running():
@@ -76,12 +82,14 @@ class WorkerClient(QObject):
 
     # ------------------------------------------------------------- commands
     def send(self, command: dict) -> int:
+        """Send a command and return its id, or 0 when the engine process cannot be started."""
         if not self.is_running():
             self.start()
+        if not self.is_running() or self.process is None:
+            return 0
         cid = command.get("id") or next(self._ids)
         command["id"] = cid
         data = (json.dumps(command, ensure_ascii=False) + "\n").encode("utf-8")
-        assert self.process is not None
         self.process.write(data)
         return cid
 
@@ -89,7 +97,9 @@ class WorkerClient(QObject):
         return self.send({"cmd": "probe", "models_dir": models_dir, "ffmpeg_path": ffmpeg_path})
 
     def upscale(self, job: dict) -> int:
-        return self.send({"cmd": "upscale", "job": job})
+        cid = self.send({"cmd": "upscale", "job": job})
+        self._job_id = cid or None
+        return cid
 
     def plan(self, job: dict) -> int:
         return self.send({"cmd": "plan", "job": job})
@@ -99,23 +109,26 @@ class WorkerClient(QObject):
             self.send({"cmd": "pause" if paused else "resume"})
 
     def cancel(self) -> None:
-        if self.is_running():
-            self.send({"cmd": "cancel"})
-            QTimer.singleShot(20000, self._kill_if_still_busy)
+        """Ask the running job to stop. If that very job is still running after the timeout, the engine is killed."""
+        job_id = self._job_id
+        if job_id is None or not self.is_running():
+            return
+        self.send({"cmd": "cancel"})
+        QTimer.singleShot(self.cancel_timeout_ms, lambda: self._kill_if_still_running(job_id))
 
     def unload(self) -> int:
         return self.send({"cmd": "unload"})
 
-    _busy_after_cancel = False
-
-    def _kill_if_still_busy(self) -> None:
-        if self._busy_after_cancel and self.is_running():
+    def _kill_if_still_running(self, job_id: int) -> None:
+        # Compare with the job that was cancelled: by now the queue may be well into the next one.
+        if self._job_id == job_id and self.is_running():
             self.log_line.emit("Worker did not stop after cancel; killing it.")
             self.kill()
 
     # ------------------------------------------------------------------ IO
     def _on_stdout(self) -> None:
-        assert self.process is not None
+        if self.process is None:
+            return
         self._buffer += bytes(self.process.readAllStandardOutput())
         while b"\n" in self._buffer:
             line, self._buffer = self._buffer.split(b"\n", 1)
@@ -128,23 +141,34 @@ class WorkerClient(QObject):
                 except json.JSONDecodeError:
                     self.log_line.emit(text)
                     continue
+                if not isinstance(obj, dict):
+                    self.log_line.emit(text)
+                    continue
+                if obj.get("type") == "finished" and obj.get("id") == self._job_id:
+                    self._job_id = None
                 self.event.emit(obj)
             else:
                 self.log_line.emit(text)
 
     def _on_stderr(self) -> None:
-        assert self.process is not None
+        if self.process is None:
+            return
         text = bytes(self.process.readAllStandardError()).decode("utf-8", errors="replace")
         for line in text.splitlines():
             if line.strip():
                 self.log_line.emit(line.rstrip())
 
     def _on_finished(self, code: int, status) -> None:  # noqa: ANN001
+        self._on_stdout()  # whatever the process wrote last (its "finished" event, for example)
+        self._on_stderr()
         crashed = status == QProcess.ExitStatus.CrashExit
-        self.stopped.emit(-1 if crashed else code)
         if not self._expect_exit:
             self.log_line.emit(f"Worker exited (code={code}, crashed={crashed}).")
-        self.process = None
+        process, self.process = self.process, None
+        self._job_id = None
+        if process is not None:
+            process.deleteLater()
+        self.stopped.emit(-1 if crashed else code)
 
     def _on_error(self, error) -> None:  # noqa: ANN001
         if self.process is not None:

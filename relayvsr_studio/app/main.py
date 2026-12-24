@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 
 from .. import APP_NAME, __version__
-from ..paths import logs_dir
+from ..paths import app_home, logs_dir
 
 
 def _setup_logging() -> None:
@@ -61,22 +62,15 @@ def _dark_palette(app) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    _setup_logging()
-    log = logging.getLogger("relayvsr_studio.app")
-    log.info("%s %s starting", APP_NAME, __version__)
+def _create_application(argv: list[str]):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from ..bootstrap.envmgr import EnvironmentManager
     from ..paths import bundle_dir
-    from .i18n import set_language
-    from .main_window import MainWindow
-    from .settings import Settings
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    app = QApplication(argv if argv is not None else sys.argv)
+    app = QApplication(argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setOrganizationName("RelayVSR Studio")
@@ -86,14 +80,114 @@ def main(argv: list[str] | None = None) -> int:
         if candidate.is_file():
             app.setWindowIcon(QIcon(str(candidate)))
             break
+    return app
 
+
+def _lock_single_instance():
+    """Hold a lock for the lifetime of the process; None when another instance already holds it.
+
+    Two instances would share one queue file and one GPU. A lock left by a crashed instance is
+    recognised by its process id and taken over.
+    """
+    from PySide6.QtCore import QLockFile
+
+    home = app_home()
+    home.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(home / "studio.lock"))
+    lock.setStaleLockTime(0)  # the lock lives as long as the application, not for a fixed time
+    return lock if lock.tryLock(100) else None
+
+
+def self_test(report: str | None = None) -> int:
+    """Build the whole GUI without a display and exercise it once.
+
+    The installer build runs this on the frozen bundle (``"RelayVSR Studio.exe" --self-test result.txt``)
+    to catch a bundle that cannot start: a missing module, resource or Qt plugin. Nothing of the
+    user's is read or written; the application folder is a temporary one.
+    """
+    import tempfile
+    import traceback
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    result, code = "", 1
+    with tempfile.TemporaryDirectory(prefix="relayvsr-selftest-") as home:
+        os.environ["RELAYVSR_HOME"] = home  # before anything computes a default path
+        try:
+            from pathlib import Path
+
+            from ..bootstrap.envmgr import EnvironmentManager
+            from ..paths import is_frozen
+            from .i18n import set_language, tr
+            from .main_window import MainWindow
+            from .settings import Settings, load_queue
+
+            app = _create_application([sys.argv[0]])
+            for language in ("ko", "en"):
+                set_language(language)
+                assert tr("Queue")
+            settings = Settings()
+            envmgr = EnvironmentManager(settings.env_path(), settings.scratch_path())
+            window = MainWindow(settings, envmgr, check_environment=False)
+            window.show()
+            clip = Path(home) / "clip.mp4"
+            clip.write_bytes(b"")
+            window.add_paths([str(clip)])
+            assert window.queue.count() == 1 and load_queue() == [str(clip)], "queue"
+            window._show_gpus([{"index": 0, "name": "GPU A", "uuid": "GPU-a", "total_gib": 16}, {"index": 1, "name": "GPU B", "uuid": "GPU-b", "total_gib": 16}])
+            assert window.gpu_combo.count() == 3, "gpu list"
+            assert envmgr.lock_file().is_file(), "engine requirements"
+            dialog = window.open_setup()
+            for _ in range(20):
+                app.processEvents()
+            dialog.close()
+            window.close()
+            window.shutdown()
+            details = ""
+            if is_frozen():  # what the first run needs must be inside the bundle
+                wheel = envmgr.app_wheel()
+                assert wheel is not None, "engine wheel missing from the bundle"
+                details = f" wheel={wheel.name} uv={envmgr.uv_executable(download=False).name}"
+            result, code = f"OK {APP_NAME} {__version__}{details}", 0
+        except BaseException:  # noqa: BLE001 - everything goes into the report
+            result = "FAILED\n" + traceback.format_exc()
+    if report:
+        with open(report, "w", encoding="utf-8") as handle:
+            handle.write(result + "\n")
+    elif sys.stderr is not None:  # a windowed build has no console
+        sys.stderr.write(result + "\n")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    if "--self-test" in argv:
+        position = argv.index("--self-test")
+        return self_test(argv[position + 1] if len(argv) > position + 1 else None)
+    _setup_logging()
+    log = logging.getLogger("relayvsr_studio.app")
+    log.info("%s %s starting", APP_NAME, __version__)
+    from PySide6.QtWidgets import QMessageBox
+
+    from ..bootstrap.envmgr import EnvironmentManager
+    from .i18n import set_language, tr
+    from .main_window import MainWindow
+    from .settings import Settings
+
+    app = _create_application(argv)
     settings = Settings.load()
     set_language(settings.language)
-    envmgr = EnvironmentManager(settings.env_path(), settings.scratch_path())
+    lock = _lock_single_instance()
+    if lock is None:
+        question = tr("RelayVSR Studio is already running. A second window would share its queue and its GPU. Start it anyway?")
+        if QMessageBox.question(None, APP_NAME, question, defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return 0
+    envmgr = EnvironmentManager(settings.env_path(), settings.scratch_path(), settings.gpu or None)
     window = MainWindow(settings, envmgr)
     window.show()
     code = app.exec()
     window.shutdown()
+    if lock is not None:
+        lock.unlock()
     return code
 
 

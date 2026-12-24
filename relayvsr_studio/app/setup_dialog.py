@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -26,7 +27,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..bootstrap import models as model_files
-from ..bootstrap.envmgr import EnvironmentManager, EnvStatus
+from ..bootstrap.envmgr import EnvironmentManager, EnvStatus, UnsafeEnvironmentError
+from ..paths import default_env_dir, default_models_dir
 from .i18n import tr
 from .settings import Settings
 
@@ -93,10 +95,20 @@ class SetupDialog(QDialog):
     environment_changed = Signal()
     models_changed = Signal()
 
-    def __init__(self, settings: Settings, envmgr: EnvironmentManager, parent: QWidget | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        envmgr: EnvironmentManager,
+        parent: QWidget | None = None,
+        *,
+        busy: Callable[[], bool] | None = None,
+        stop_engine: Callable[[], None] | None = None,
+    ):
         super().__init__(parent)
         self.settings = settings
         self.envmgr = envmgr
+        self._busy = busy or (lambda: False)  # True while a job is running
+        self._stop_engine = stop_engine or (lambda: None)  # releases the environment's files (python.exe, DLLs)
         self.setWindowTitle(tr("Environment setup"))
         self.resize(760, 640)
         self._install_thread: _InstallThread | None = None
@@ -230,14 +242,33 @@ class SetupDialog(QDialog):
         self.log.appendPlainText(text)
 
     # -------------------------------------------------------------- status
+    def _checked_folder(self, edit: QLineEdit, current: str, default: Path, title: str, *, dedicated: bool) -> str:
+        """The folder typed into ``edit`` if it can be used, else ``current`` (after telling the user why)."""
+        text = edit.text().strip()
+        if not text:  # an empty field means "the default", never the current directory
+            text = str(default)
+        problem = None
+        if not Path(text).is_absolute():
+            problem = tr("Enter a full path, for example D:\\RelayVSR\\engine.")
+        elif dedicated and text != current and EnvironmentManager(Path(text)).foreign_entries():
+            # The engine is installed directly into this folder and "Remove environment" deletes it as a whole.
+            problem = tr("This folder already contains other files. Choose an empty folder for the engine.")
+        if problem:
+            QMessageBox.warning(self, title, f"{problem}\n{text}")
+            text = current
+        edit.setText(text)
+        return text
+
     def apply_paths(self) -> None:
         changed = False
-        if self.settings.models_dir != self.models_dir_edit.text().strip():
-            self.settings.models_dir = self.models_dir_edit.text().strip()
+        models = self._checked_folder(self.models_dir_edit, self.settings.models_dir, default_models_dir(), tr("Models folder"), dedicated=False)
+        if self.settings.models_dir != models:
+            self.settings.models_dir = models
             changed = True
-        if self.settings.env_dir != self.env_dir_edit.text().strip():
-            self.settings.env_dir = self.env_dir_edit.text().strip()
-            self.envmgr.env_dir = Path(self.settings.env_dir)
+        env = self._checked_folder(self.env_dir_edit, self.settings.env_dir, default_env_dir(), tr("Engine folder"), dedicated=True)
+        if self.settings.env_dir != env:
+            self.settings.env_dir = env
+            self.envmgr.env_dir = Path(env)
             changed = True
         scratch = self.scratch_dir_edit.text().strip()
         if self.settings.scratch_dir != scratch:
@@ -305,15 +336,23 @@ class SetupDialog(QDialog):
                 row["bar"].setFormat("100%")
                 row["button"].setEnabled(False)
             else:
-                row["status"].setText(f"{tr('Not downloaded')} ({_gb(missing)})")
-                row["button"].setEnabled(scale not in self._download_threads)
+                if scale not in self._download_threads:  # a running download shows its own progress and a Cancel button
+                    row["status"].setText(f"{tr('Not downloaded')} ({_gb(missing)})")
+                    row["button"].setEnabled(True)
 
     # ------------------------------------------------------------- install
+    def _refuse_while_busy(self) -> bool:
+        if self._busy():
+            QMessageBox.information(self, tr("Environment setup"), tr("Wait for the running job to finish (or cancel it) first."))
+            return True
+        return False
+
     def install(self, app_only: bool = False) -> None:
         """Install or repair the engine; ``app_only`` just refreshes the app's own engine package."""
-        self.apply_paths()
-        if self._install_thread is not None:
+        if self._install_thread is not None or self._refuse_while_busy():
             return
+        self.apply_paths()
+        self._stop_engine()  # a running engine keeps its files locked
         self.install_button.setEnabled(False)
         self.cancel_install_button.setEnabled(True)
         self.append_log("=== engine install ===")
@@ -349,19 +388,29 @@ class SetupDialog(QDialog):
         self.refresh_status()
 
     def remove_environment(self) -> None:
+        if self._install_thread is not None or self._refuse_while_busy():
+            return
         if QMessageBox.question(self, tr("Remove environment"), f"{self.envmgr.env_dir}\n\n{tr('Remove environment')}?") != QMessageBox.StandardButton.Yes:
             return
-        self.envmgr.remove()
+        self._stop_engine()  # otherwise python.exe and the loaded DLLs cannot be deleted
+        try:
+            self.envmgr.remove()
+        except UnsafeEnvironmentError as error:
+            QMessageBox.warning(self, tr("Remove environment"), str(error))
+            self.append_log(f"!!! {error}")
         self.refresh_status()
         self.environment_changed.emit()
 
     # ------------------------------------------------------------ download
     def download(self, scale: int) -> None:
-        self.apply_paths()
-        if scale in self._download_threads:
-            return
+        """Start the download of a model, or cancel it when it is already running (the button toggles)."""
         row = self.model_rows[scale]
-        row["button"].setEnabled(False)
+        if scale in self._download_threads:
+            self._download_threads[scale].cancel()
+            row["button"].setEnabled(False)  # until the thread has stopped
+            return
+        self.apply_paths()
+        row["button"].setText(tr("Cancel"))
         row["status"].setText(tr("Downloading…"))
         thread = _DownloadThread(self.settings.models_dir, scale, self)
         thread.progress.connect(lambda e, s=scale: self._download_progress(s, e))
@@ -381,19 +430,32 @@ class SetupDialog(QDialog):
 
     def _download_done(self, scale: int) -> None:
         self._download_threads.pop(scale, None)
+        self.model_rows[scale]["button"].setText(tr("Download"))
         self.refresh_models()
         self.models_changed.emit()
 
     def _download_failed(self, scale: int, message: str) -> None:
         self._download_threads.pop(scale, None)
+        row = self.model_rows[scale]
+        row["button"].setText(tr("Download"))
+        row["button"].setEnabled(True)
+        if message == "cancelled":  # the part that was downloaded is kept; Download continues from there
+            row["status"].setText(tr("Cancelled"))
+            return
         self.append_log(f"!!! [{scale}x] {message}")
-        self.model_rows[scale]["status"].setText(f"{tr('Failed')}: {message[:60]}")
-        self.model_rows[scale]["button"].setEnabled(True)
+        row["status"].setText(f"{tr('Failed')}: {message[:60]}")
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def shutdown(self, wait_ms: int = 3000) -> None:
+        """Stop background work before the application exits (a running thread must not outlive its objects)."""
         for thread in list(self._download_threads.values()):
             thread.cancel()
-        super().closeEvent(event)
+        if self._install_thread is not None:
+            self.envmgr.cancel()
+        threads = [*self._download_threads.values(), self._install_thread, getattr(self, "_status_thread", None)]
+        for thread in threads:
+            if thread is not None and thread.isRunning() and not thread.wait(wait_ms):
+                thread.terminate()  # stuck in a network read; nothing is lost, downloads resume from the .part file
+                thread.wait(1000)
 
     @staticmethod
     def open_folder(path: str | Path) -> None:

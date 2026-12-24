@@ -137,6 +137,31 @@ STRINGS: dict[str, dict[str, str]] = {
         "Waiting for free VRAM…": "VRAM이 비기를 기다리는 중…",
         "Open": "열기",
         "Preset: RTX 50 series (Blackwell) tuned": "프리셋: RTX 50 시리즈(Blackwell) 최적화",
+        "&File": "파일(&F)",
+        "&Tools": "도구(&T)",
+        "&Help": "도움말(&H)",
+        "E&xit": "종료(&X)",
+        "Auto (default GPU)": "자동 (기본 GPU)",
+        "The graphics card the engine runs on. Changing it restarts the engine.": "엔진을 실행할 그래픽 카드입니다. 바꾸면 엔진을 다시 시작합니다.",
+        "The GPU change takes effect after the current job.": "GPU 변경은 현재 작업이 끝난 뒤 적용됩니다.",
+        "The selected GPU is no longer available; using the default GPU.": "선택해 둔 GPU를 찾을 수 없어 기본 GPU를 사용합니다.",
+        "The selected GPU could not be used; switching back to the default GPU.": "선택한 GPU를 사용할 수 없어 기본 GPU로 되돌립니다.",
+        "A job is still running. Stop it and quit? It starts again from its first frame the next time.": (
+            "작업이 진행 중입니다. 중단하고 종료할까요? 다음 실행 때 첫 프레임부터 다시 시작합니다."
+        ),
+        "RelayVSR Studio is already running. A second window would share its queue and its GPU. Start it anyway?": (
+            "RelayVSR Studio가 이미 실행 중입니다. 창을 하나 더 열면 작업 목록과 GPU를 함께 쓰게 됩니다. 그래도 실행할까요?"
+        ),
+        "Engine could not be started": "엔진을 시작할 수 없습니다",
+        "Restart the application to apply the language.": "언어 설정은 앱을 다시 시작하면 적용됩니다.",
+        "Enter a full path, for example D:\\RelayVSR\\engine.": "전체 경로를 입력하세요. 예: D:\\RelayVSR\\engine",
+        "This folder already contains other files. Choose an empty folder for the engine.": (
+            "이 폴더에는 이미 다른 파일이 있습니다. 엔진용으로 빈 폴더를 지정하세요."
+        ),
+        "Wait for the running job to finish (or cancel it) first.": "실행 중인 작업이 끝난 뒤(또는 취소한 뒤) 다시 시도하세요.",
+        "audio copied": "오디오 복사",
+        "audio converted to AAC": "오디오 AAC 변환",
+        "no audio": "오디오 없음",
     },
 }
 

@@ -12,7 +12,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QByteArray, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME, __version__
 from ..bootstrap import models as model_files
 from ..bootstrap.envmgr import EnvironmentManager, EnvStatus
-from ..paths import app_home, clean_scratch, logs_dir, scratch_subdir
+from ..paths import app_home, clean_previews, clean_scratch, logs_dir, scratch_subdir
 from .i18n import tr
 from .settings import Settings, load_queue, save_queue
 from .setup_dialog import SetupDialog
@@ -76,6 +76,15 @@ class Job:
     error: str | None = None
     command_id: int | None = None
     scale: int = 4
+    cancel_requested: bool = False
+    temporary: list[str] = field(default_factory=list)  # files the engine is writing; removed here if it dies
+
+
+def format_eta(seconds: float) -> str:
+    """``m:ss`` below an hour, ``h:mm:ss`` above."""
+    seconds = max(0, int(seconds))
+    hours, minutes, secs = seconds // 3600, seconds % 3600 // 60, seconds % 60
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 class _StatusThread(QThread):
@@ -90,7 +99,7 @@ class _StatusThread(QThread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings: Settings, envmgr: EnvironmentManager):
+    def __init__(self, settings: Settings, envmgr: EnvironmentManager, *, check_environment: bool = True):
         super().__init__()
         self.settings = settings
         self.envmgr = envmgr
@@ -102,26 +111,34 @@ class MainWindow(QMainWindow):
         self.current: Job | None = None
         self.env_status: EnvStatus | None = None
         self.gpu: dict | None = None
+        self.gpus: list[dict] = []
         self.encoders: dict | None = None
         self.pause_requested = False
         self._run_started = 0.0
         self._restart_pending = False
+        self._closing = False
+        self._setup_dialog: SetupDialog | None = None
         self._preview_dirs: dict[str, Path] = {}
+        self.envmgr.gpu = settings.gpu or None
         clean_scratch(settings.scratch_path())
+        clean_previews()
         self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.resize(1280, 860)
+        if settings.window_geometry:
+            self.restoreGeometry(QByteArray.fromBase64(settings.window_geometry.encode("ascii", "ignore")))
         self.setAcceptDrops(True)
         self._build_menu()
         self._build_ui()
         self._load_settings_into_ui()
         for path in load_queue():  # restored as waiting; nothing starts by itself
             self._add_job(Path(path))
-        self.statusBar().showMessage(tr("Checking environment…"))
-        QTimer.singleShot(200, self.check_environment)
+        if check_environment:
+            self.statusBar().showMessage(tr("Checking environment…"))
+            QTimer.singleShot(200, self.check_environment)
 
     # ------------------------------------------------------------------ UI
     def _build_menu(self) -> None:
-        file_menu = self.menuBar().addMenu("&File")
+        file_menu = self.menuBar().addMenu(tr("&File"))
         add_files = QAction(tr("Add files…"), self)
         add_files.setShortcut("Ctrl+O")
         add_files.triggered.connect(self.add_files)
@@ -130,12 +147,12 @@ class MainWindow(QMainWindow):
         add_folder.triggered.connect(self.add_folder)
         file_menu.addAction(add_folder)
         file_menu.addSeparator()
-        quit_action = QAction("E&xit", self)
+        quit_action = QAction(tr("E&xit"), self)
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
 
-        tools_menu = self.menuBar().addMenu("&Tools")
+        tools_menu = self.menuBar().addMenu(tr("&Tools"))
         setup_action = QAction(tr("Environment setup"), self)
         setup_action.triggered.connect(self.open_setup)
         tools_menu.addAction(setup_action)
@@ -152,7 +169,7 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _=False, c=code: self.set_language(c))
             lang_menu.addAction(action)
 
-        help_menu = self.menuBar().addMenu("&Help")
+        help_menu = self.menuBar().addMenu(tr("&Help"))
         page = QAction("RelayVSR project page", self)
         page.triggered.connect(lambda: webbrowser.open("https://kopperx.github.io/RelayVSR/"))
         help_menu.addAction(page)
@@ -221,6 +238,13 @@ class MainWindow(QMainWindow):
 
         model_box = QGroupBox(tr("Model"))
         model_form = QFormLayout(model_box)
+        self.model_form = model_form
+        self.gpu_combo = QComboBox()  # shown only when the machine has more than one NVIDIA card
+        self.gpu_combo.addItem(tr("Auto (default GPU)"), "")
+        self.gpu_combo.setToolTip(tr("The graphics card the engine runs on. Changing it restarts the engine."))
+        self.gpu_combo.activated.connect(self._gpu_chosen)
+        model_form.addRow(tr("GPU"), self.gpu_combo)
+        model_form.setRowVisible(self.gpu_combo, False)
         self.scale_combo = QComboBox()
         self.scale_combo.addItem(tr("4x (RelayVSR)"), 4)
         self.scale_combo.addItem(tr("2x (RelayVSR_X2)"), 2)
@@ -461,22 +485,26 @@ class MainWindow(QMainWindow):
     def set_language(self, code: str) -> None:
         self.settings.language = code
         self.settings.save()
-        QMessageBox.information(self, tr("Language"), "Restart the application to apply the language.")
+        QMessageBox.information(self, tr("Language"), tr("Restart the application to apply the language."))
 
     # --------------------------------------------------------- environment
     def check_environment(self) -> None:
+        if self._closing:
+            return
         self._status_thread = _StatusThread(self.envmgr, self)
         self._status_thread.result.connect(self._environment_checked)
         self._status_thread.start()
 
     def _environment_checked(self, status: EnvStatus) -> None:
+        if self._closing:
+            return  # a check that was still running when the window closed must not start the engine again
         self.env_status = status
         if status.ready:
             self.statusBar().showMessage(tr("Engine ready"))
             self.env_button.setText(tr("Environment") + " ✓")
             if not self.client.is_running():
                 self.client.start()
-                self.client.probe(models_dir=str(self.settings.models_path()), ffmpeg_path=self.settings.ffmpeg_path or None)
+                self._probe()
         else:
             self.statusBar().showMessage(tr("Engine not installed"))
             self.env_button.setText(tr("Environment") + " !")
@@ -491,12 +519,16 @@ class MainWindow(QMainWindow):
                     dialog.install()
 
     def open_setup(self) -> SetupDialog:
-        dialog = SetupDialog(self.settings, self.envmgr, self)
-        dialog.environment_changed.connect(self._environment_changed)
-        dialog.models_changed.connect(self.refresh_model_status)
-        dialog.setModal(False)
+        dialog = self._setup_dialog
+        if dialog is None:  # one dialog for the lifetime of the window: its downloads keep running when it is closed
+            dialog = SetupDialog(self.settings, self.envmgr, self, busy=lambda: self.current is not None, stop_engine=self.client.stop)
+            dialog.environment_changed.connect(self._environment_changed)
+            dialog.models_changed.connect(self.refresh_model_status)
+            dialog.setModal(False)
+            self._setup_dialog = dialog
         dialog.show()
-        self._setup_dialog = dialog
+        dialog.raise_()
+        dialog.activateWindow()
         return dialog
 
     def _environment_changed(self) -> None:
@@ -507,6 +539,64 @@ class MainWindow(QMainWindow):
             return
         self.client.stop()
         self.check_environment()
+
+    # ------------------------------------------------------------------ GPU
+    def _probe(self) -> None:
+        self.client.probe(models_dir=str(self.settings.models_path()), ffmpeg_path=self.settings.ffmpeg_path or None)
+
+    def _show_gpus(self, gpus: list[dict]) -> None:
+        """Offer the choice of card when the machine has more than one."""
+        self.gpus = [gpu for gpu in gpus if gpu.get("uuid")]
+        saved = self.settings.gpu or ""
+        if saved and self.gpus and not any(gpu["uuid"] == saved for gpu in self.gpus):
+            self.append_log(f"{tr('The selected GPU is no longer available; using the default GPU.')} ({self.settings.gpu_name or saved})")
+            saved = self.settings.gpu = self.settings.gpu_name = ""
+            self.envmgr.gpu = None
+            self.settings.save()
+        combo = self.gpu_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tr("Auto (default GPU)"), "")
+        for gpu in self.gpus:
+            combo.addItem(f"{gpu.get('index')}: {gpu.get('name')} ({float(gpu.get('total_gib') or 0):.0f} GB)", gpu["uuid"])
+        combo.setCurrentIndex(max(0, combo.findData(saved)))
+        combo.blockSignals(False)
+        self.model_form.setRowVisible(combo, len(self.gpus) >= 2)
+
+    def _selected_gpu_failed(self, event: dict) -> bool:
+        """The engine found no usable GPU while restricted to the chosen card: go back to the default card.
+
+        Happens once per choice (the choice is cleared), so a machine without any working GPU
+        does not restart the engine in a loop.
+        """
+        if not self.settings.gpu or not event.get("selected") or (event.get("gpu") or {}).get("available") or self.current is not None:
+            return False
+        self.append_log(f"{tr('The selected GPU could not be used; switching back to the default GPU.')} ({self.settings.gpu_name or self.settings.gpu})")
+        self.settings.gpu = self.settings.gpu_name = ""
+        self.envmgr.gpu = None
+        self.settings.save()
+        self.client.stop()
+        self.client.start()
+        self._probe()
+        return True
+
+    def _gpu_chosen(self, index: int) -> None:
+        uuid = str(self.gpu_combo.itemData(index) or "")
+        if uuid == (self.settings.gpu or ""):
+            return
+        self.settings.gpu = uuid
+        self.settings.gpu_name = next((str(gpu.get("name") or "") for gpu in self.gpus if gpu.get("uuid") == uuid), "")
+        self.settings.save()
+        self.envmgr.gpu = uuid or None
+        if self.current is not None:  # the running job keeps its card
+            self._restart_pending = True
+            self.append_log(tr("The GPU change takes effect after the current job."))
+            return
+        # The card is fixed when the engine process starts: start a new one.
+        self.client.stop()
+        if self.env_status is not None and self.env_status.ready:
+            self.client.start()
+            self._probe()
 
     def _preview_dir(self, job: Job) -> Path:
         root = scratch_subdir("previews", self.settings.scratch_path()) or app_home() / "previews"
@@ -576,6 +666,8 @@ class MainWindow(QMainWindow):
             text += f" · {job.message}"
         elif job.status == "done" and job.result:
             text += f" · {job.result.get('output_size', ['?', '?'])[0]}x{job.result.get('output_size', ['?', '?'])[1]} · {job.result.get('fps', 0)} fps"
+            if job.result.get("audio_mode") == "aac":
+                text += f" · {tr('audio converted to AAC')}"
         elif job.status == "failed" and job.error:
             text += f" · {job.error[:80]}"
         item.setText(text)
@@ -716,17 +808,20 @@ class MainWindow(QMainWindow):
         self.run_next()
 
     def run_next(self) -> None:
-        if self.current is not None:
+        if self.current is not None or self._closing:
             return
         if self.pause_check.isChecked():
+            # The queue stops here; Start continues with the files that are still waiting.
             self.pause_check.setChecked(False)
+            self.start_button.setEnabled(True)
+            self.cancel_button.setEnabled(False)
             self.progress_label.setText(tr("Ready"))
             return
         job = next((j for j in self.jobs if j.status == "waiting"), None)
         if job is None:
+            # The label keeps the outcome of the last job (where it was written, or why it failed).
             self.start_button.setEnabled(True)
             self.cancel_button.setEnabled(False)
-            self.progress_label.setText(tr("Done"))
             self.statusBar().showMessage(tr("Done"))
             return
         try:
@@ -740,10 +835,14 @@ class MainWindow(QMainWindow):
         job.status = "running"
         job.message = tr("Loading models…")
         job.progress = 0.0
+        job.cancel_requested = False
+        job.temporary = []
+        job.error = None
         self._update_item(job)
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self._reset_pause(enabled=True)
+        self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         self.progress_label.setText(f"{job.input.name} — {tr('Loading models…')}")
         self.preview_in.setPixmap(QPixmap())
@@ -753,8 +852,9 @@ class MainWindow(QMainWindow):
         self._run_started = time.time()
         self.append_log(f"=== {job.input} -> {job.output}")
         self.append_log(f"config: {cfg}")
-        self.client._busy_after_cancel = True
         job.command_id = self.client.upscale(cfg)
+        if not job.command_id:  # the engine process could not be started
+            self._job_ended(job, "failed", tr("Engine could not be started"))
 
     def toggle_pause(self, paused: bool) -> None:
         if self.current is None:
@@ -771,31 +871,72 @@ class MainWindow(QMainWindow):
 
     def cancel_current(self) -> None:
         if self.current is not None:
+            self.current.cancel_requested = True
             self.progress_label.setText(tr("Cancelled") + "…")
             self.client.cancel()
 
     def on_worker_stopped(self, code: int) -> None:
-        if self.current is not None:
-            job = self.current
-            job.status = "failed"
-            job.error = tr("Engine process exited unexpectedly") + f" (code {code})"
-            self._update_item(job)
-            self.current = None
-            self.start_button.setEnabled(True)
-            self.cancel_button.setEnabled(False)
-            self._reset_pause()
-            self._save_queue()
-            self.progress_label.setText(job.error)
+        job = self.current
+        if job is None or self._closing:
+            return  # on exit the interrupted job stays "running" so that it is listed again next time
+        self._remove_temporary_files(job)  # the engine could not clean up after itself
+        if job.cancel_requested:  # it had to be killed to stop: still a cancel, not a failure
+            self._job_ended(job, "cancelled")
+        else:
+            self._job_ended(job, "failed", tr("Engine process exited unexpectedly") + f" (code {code})")
+
+    def _job_ended(self, job: Job, status: str, error: str | None = None) -> None:
+        """Common end of a job, however it ended; the queue then moves on."""
+        job.status, job.error = status, error
+        self.current = None
+        self._update_item(job)
+        self._reset_pause()
+        self.progress.setRange(0, 1000)  # leave the "unknown length" busy indicator
+        if status == "done":
+            self.progress.setValue(1000)
+        elif status == "cancelled":
+            self.progress_label.setText(tr("Cancelled"))
+        else:
+            self.progress_label.setText(f"{tr('Failed')}: {error}")
+        self._save_queue()
+        self._cleanup_previews(job)
+        if self._restart_pending:
+            self._restart_pending = False
+            self.client.stop()
+            self.check_environment()
+        QTimer.singleShot(50, self.run_next)
+
+    def _remove_temporary_files(self, job: Job) -> None:
+        """Delete what a stopped engine process left behind (its in-progress encode)."""
+        for name in job.temporary:
+            path = Path(name)
+            if not path.name.startswith("."):  # the engine's temporary files are dot files; never touch anything else
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                log.warning("Could not remove %s: %s", path, error)
+        job.temporary = []
 
     # -------------------------------------------------------------- events
     def on_event(self, event: dict) -> None:
+        if self._closing:
+            return  # the engine reports the job as cancelled while it shuts down; the queue was already saved with it
         kind = event.get("type")
         if kind == "hello":
             self.append_log(f"worker pid {event.get('pid')} python {event.get('python')}")
         elif kind == "probe":
             self.gpu = event.get("gpu")
             self.encoders = event.get("encoders")
+            if event.get("error"):
+                self.append_log(f"[error] {event['error']}")
+                if self._selected_gpu_failed(event):
+                    return
             self._show_gpu()
+            self._show_gpus(event.get("gpus") or [])
+        elif kind == "files":
+            if self.current is not None:
+                self.current.temporary = [str(name) for name in event.get("temporary") or []]
         elif kind == "gpu":
             self.gpu = event.get("gpu")
             self._show_gpu()
@@ -836,7 +977,8 @@ class MainWindow(QMainWindow):
         if not g.get("available"):
             self.gpu_label.setText(tr("No CUDA GPU detected"))
             return
-        text = f"{g.get('name')} · {g.get('total_gib')} GiB · {g.get('architecture')} · Triton {'✓' if g.get('triton') else '✗'}"
+        number = f"GPU {g['physical_index']} · " if g.get("physical_index") is not None and len(self.gpus) >= 2 else ""
+        text = f"{number}{g.get('name')} · {g.get('total_gib')} GiB · {g.get('architecture')} · Triton {'✓' if g.get('triton') else '✗'}"
         if g.get("capability") and tuple(g["capability"]) >= (12, 0):
             text += " · " + tr("Preset: RTX 50 series (Blackwell) tuned")
         self.gpu_label.setText(text)
@@ -877,7 +1019,7 @@ class MainWindow(QMainWindow):
         else:
             self.progress.setRange(0, 0)
         eta = event.get("eta")
-        eta_text = f" · {tr('ETA')} {int(eta // 60)}:{int(eta % 60):02d}" if eta is not None else ""
+        eta_text = f" · {tr('ETA')} {format_eta(eta)}" if eta is not None else ""
         self.progress_label.setText(
             f"{job.input.name} — {frame}/{total or '?'} {tr('frames')} · {event.get('fps', 0):.2f} fps{eta_text} · "
             f"VRAM {event.get('vram_gib', 0):.1f} GiB ({tr('peak')} {event.get('vram_peak_gib', 0):.1f}) · {tr('Keyframes')} {event.get('keyframes', 0)}"
@@ -896,36 +1038,28 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, event: dict) -> None:
         job = self.current
-        self.client._busy_after_cancel = False
-        if job is None:
+        if job is None or (job.command_id and event.get("id") not in (None, job.command_id)):
             return
+        job.temporary = []  # the engine removed its own files
         if event.get("ok"):
-            job.status = "done"
             job.result = event.get("result")
             job.progress = 1.0
-            self.progress.setRange(0, 1000)
-            self.progress.setValue(1000)
             r = job.result or {}
-            self.progress_label.setText(f"{tr('Output written to')} {r.get('output')} · {r.get('frames')} {tr('frames')} · {r.get('fps')} fps · {tr('peak')} VRAM {r.get('peak_vram_gib')} GiB")
+            if r.get("output"):
+                job.output = Path(r["output"])  # may differ from the request when that name could not be replaced
+            audio = {"copy": tr("audio copied"), "aac": tr("audio converted to AAC")}.get(r.get("audio_mode"), tr("no audio"))
+            self._job_ended(job, "done")
+            self.progress_label.setText(
+                f"{tr('Output written to')} {r.get('output')} · {r.get('frames')} {tr('frames')} · {r.get('fps')} fps · "
+                f"{tr('peak')} VRAM {r.get('peak_vram_gib')} GiB · {audio}"
+            )
             self.append_log(f"done: {r}")
         elif event.get("cancelled"):
-            job.status = "cancelled"
-            self.progress_label.setText(tr("Cancelled"))
+            self._job_ended(job, "cancelled")
         else:
-            job.status = "failed"
-            job.error = event.get("error", "error")
-            self.progress_label.setText(f"{tr('Failed')}: {job.error}")
-            self.append_log(f"failed: {job.error}\n{event.get('traceback', '')}")
-        self._update_item(job)
-        self.current = None
-        self._reset_pause()
-        self._save_queue()
-        self._cleanup_previews(job)
-        if self._restart_pending:
-            self._restart_pending = False
-            self.client.stop()
-            self.check_environment()
-        QTimer.singleShot(50, self.run_next)
+            error = event.get("error", "error")
+            self._job_ended(job, "failed", error)
+            self.append_log(f"failed: {error}\n{event.get('traceback', '')}")
 
     def _cleanup_previews(self, job: Job) -> None:
         folder = self._preview_dirs.pop(job.id, app_home() / "previews" / job.id)
@@ -961,14 +1095,28 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.current is not None:
-            if QMessageBox.question(self, APP_NAME, tr("Cancel") + "?") != QMessageBox.StandardButton.Yes:
+            question = tr("A job is still running. Stop it and quit? It starts again from its first frame the next time.")
+            if QMessageBox.question(self, APP_NAME, question) != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
         self._save_settings_from_ui()
         super().closeEvent(event)
 
     def shutdown(self) -> None:
-        self.client.stop()
+        """Called once when the application exits."""
+        self._closing = True
+        job = self.current
+        self._save_queue()  # with the interrupted job still in it: it is listed again at the next start
+        self.client.stop()  # the engine cancels the job and removes its files; it is killed if it takes too long
+        if job is not None:
+            self._remove_temporary_files(job)
+            self._cleanup_previews(job)
+        if self._setup_dialog is not None:
+            self._setup_dialog.shutdown()
+        thread = getattr(self, "_status_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.wait(3000)
 
 
 __all__ = ["MainWindow"]
