@@ -14,12 +14,13 @@ state.write_text(json.dumps(calls))
 
 if args[:1] == ["venv"]:
     env = Path(args[1])
-    (env / "bin").mkdir(parents=True, exist_ok=True)
-    (env / "lib").mkdir(exist_ok=True)
+    scripts, python_name = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    (env / scripts).mkdir(parents=True, exist_ok=True)
+    (env / ("Lib" if os.name == "nt" else "lib")).mkdir(exist_ok=True)
     (env / "pyvenv.cfg").write_text("home = fake\n")
-    python = env / "bin" / "python"
+    python = env / scripts / python_name
     if not python.exists():
-        python.symlink_to(sys.executable)
+        python.write_bytes(b"")  # only its existence matters to the tests
     print("Creating virtual environment")
 elif args[:2] == ["pip", "freeze"]:
     print(os.environ.get("FAKE_UV_FREEZE", ""))

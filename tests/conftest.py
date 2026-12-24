@@ -24,6 +24,15 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.delenv("RELAYVSR_SCRATCH", raising=False)
 
 
+def script_command(script: Path, folder: Path) -> str:
+    """Something executable that runs the Python ``script``: the script itself, or a .cmd launcher on Windows."""
+    if os.name != "nt":
+        return str(script)
+    launcher = Path(folder) / f"{Path(script).stem}.cmd"
+    launcher.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\nexit /b %ERRORLEVEL%\r\n', encoding="utf-8")
+    return str(launcher)
+
+
 def pattern(index: int, height: int = 48, width: int = 64):
     """A frame that is different in every corner (so rotations are detectable) and changes over time."""
     import numpy as np
