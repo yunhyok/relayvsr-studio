@@ -29,7 +29,7 @@ engine = [
   "diffusers==0.37.1",
   "accelerate>=1.0,<2",
   "einops>=0.8",
-  "av>=17,<19",
+  "av>=18.1.1,<19",
   "safetensors>=0.6",
   "numpy>=1.26",
   "pillow>=10",

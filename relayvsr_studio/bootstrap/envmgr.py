@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,14 +24,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import __version__
-from ..paths import app_home, bundle_dir, default_env_dir, is_frozen, scratch_environment, scratch_subdir
+from ..paths import GPU_ENV, app_home, bundle_dir, default_env_dir, is_frozen, scratch_environment, scratch_subdir
 
 Progress = Callable[[dict], None]
 
 PYTHON_VERSION = "3.12"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+PYPI_INDEX = "https://pypi.org/simple"
 UV_RELEASE = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
 LOCK_NAME = "engine-cu128.txt"
+MARKER_NAME = ".relayvsr-engine"  # written into environments this app created: the folder is ours to delete
+# Top-level names a Python environment consists of (compared in lower case).
+VENV_ENTRIES = frozenset({"scripts", "lib", "lib64", "bin", "include", "share", "etc", "pyvenv.cfg", ".gitignore", "cachedir.tag", ".lock", MARKER_NAME})
+
+
+class UnsafeEnvironmentError(RuntimeError):
+    """The engine folder holds files that are not part of the environment; it is not deleted or installed into."""
+
+
+def parse_pins(text: str) -> dict[str, str]:
+    """``name==version`` lines of a requirements listing, keyed by normalised package name."""
+    pins: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if "==" not in line:
+            continue
+        name, version = line.split("==", 1)
+        pins[re.sub(r"[-_.]+", "-", name.strip().lower())] = version.split(";", 1)[0].strip()
+    return pins
 
 
 def _no_window() -> int:
@@ -88,9 +109,10 @@ print(json.dumps(out))
 
 
 class EnvironmentManager:
-    def __init__(self, env_dir: Path | None = None, scratch_dir: Path | None = None):
+    def __init__(self, env_dir: Path | None = None, scratch_dir: Path | None = None, gpu: str | None = None):
         self.env_dir = Path(env_dir) if env_dir else default_env_dir()
         self.scratch_dir = Path(scratch_dir) if scratch_dir else None
+        self.gpu = gpu or None  # UUID (or NVML index) of the card the engine runs on; None = CUDA's default
         self.home = app_home()
         self.tools_dir = self.home / "tools"
         self._process: subprocess.Popen | None = None
@@ -132,6 +154,8 @@ class EnvironmentManager:
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         if self.scratch_dir:
             env.update(scratch_environment(self.scratch_dir))
+        if self.gpu:
+            env[GPU_ENV] = self.gpu  # the worker restricts itself to this card before CUDA starts
         root = self.source_root()
         if root is not None:
             env["PYTHONPATH"] = str(root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -241,6 +265,8 @@ class EnvironmentManager:
                 raise InterruptedError("Setup cancelled")
         code = self._process.wait()
         self._process = None
+        if self._cancel.is_set():  # cancel() killed the process: that is not a failed command
+            raise InterruptedError("Setup cancelled")
         if code != 0:
             raise RuntimeError(f"Command failed ({code}): {' '.join(str(c) for c in cmd)}\n" + "\n".join(tail[-15:]))
 
@@ -259,18 +285,32 @@ class EnvironmentManager:
         env["UV_HTTP_TIMEOUT"] = "600"
         env["UV_NO_PROGRESS"] = "1"
         python = self.python_executable()
+        indexes = ["--index-url", TORCH_INDEX, "--extra-index-url", PYPI_INDEX, "--index-strategy", "unsafe-best-match"]
+        if not (self.env_dir / "pyvenv.cfg").is_file():  # a new environment: never mix it into a folder that holds something else
+            foreign = self.foreign_entries()
+            if foreign:
+                raise UnsafeEnvironmentError(self._foreign_message(foreign, "install the engine into"))
         if not reinstall_app_only or not python.is_file():
             if progress:
                 progress({"type": "step", "step": "venv", "message": f"Creating Python {PYTHON_VERSION} environment"})
             self.env_dir.parent.mkdir(parents=True, exist_ok=True)
             self._run([str(uv), "venv", str(self.env_dir), "--python", PYTHON_VERSION, "--seed", "--allow-existing"], progress, env)
+            self._mark_owned()
             if progress:
                 progress({"type": "step", "step": "torch", "message": "Installing PyTorch (CUDA 12.8), Triton and engine packages (~3.5 GB download)"})
-            self._run(
-                [str(uv), "pip", "install", "--python", str(python), "-r", str(self.lock_file()), "--index-url", TORCH_INDEX, "--extra-index-url", "https://pypi.org/simple", "--index-strategy", "unsafe-best-match"],
-                progress,
-                env,
-            )
+            self._run([str(uv), "pip", "install", "--python", str(python), "-r", str(self.lock_file()), *indexes], progress, env)
+        else:
+            # Upgrade: PyTorch and friends stay; only packages whose pinned version changed are replaced.
+            self._mark_owned()
+            changed = self.outdated_pins(uv, python, env)
+            if changed:
+                if progress:
+                    progress({"type": "step", "step": "packages", "message": f"Updating engine packages: {', '.join(changed)}"})
+                try:
+                    self._run([str(uv), "pip", "install", "--python", str(python), *changed, "--constraint", str(self.lock_file()), *indexes], progress, env)
+                except RuntimeError as error:  # offline: the installed versions keep working
+                    if progress:
+                        progress({"type": "log", "message": f"Could not update {', '.join(changed)} ({str(error).splitlines()[0]}). Use Install / repair engine when you are online."})
         wheel = self.app_wheel()
         if progress:
             progress({"type": "step", "step": "app", "message": "Installing RelayVSR Studio engine package"})
@@ -288,9 +328,70 @@ class EnvironmentManager:
             progress({"type": "step", "step": "done", "message": "Environment ready" if status.ready else f"Environment check failed: {status.error}"})
         return status
 
+    # ------------------------------------------------------------- removal
+    def foreign_entries(self) -> list[str]:
+        """Names in the engine folder that do not belong to the environment.
+
+        Empty for a missing or empty folder and for an environment this app created. Anything
+        else (documents, other programs, a whole drive) must never be installed into or deleted.
+        """
+        env = self.env_dir
+        try:
+            names = sorted(entry.name for entry in env.iterdir())
+        except OSError:
+            return []
+        if not names or MARKER_NAME in names:
+            return []
+        if "pyvenv.cfg" not in names:
+            return names  # not an environment at all
+        return [name for name in names if name.lower() not in VENV_ENTRIES]
+
+    def _foreign_message(self, foreign: list[str], action: str) -> str:
+        shown = ", ".join(foreign[:5]) + (" ..." if len(foreign) > 5 else "")
+        return f"Refusing to {action} {self.env_dir}: the folder also contains other files ({shown}). Choose an empty folder for the engine."
+
+    def _mark_owned(self) -> None:
+        """Remember that this folder was created by the app (only when nothing foreign lives in it)."""
+        try:
+            if (self.env_dir / "pyvenv.cfg").is_file() and not self.foreign_entries():
+                (self.env_dir / MARKER_NAME).write_text("Created by RelayVSR Studio. Deleted as a whole by Remove environment.\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def outdated_pins(self, uv: Path, python: Path, env: dict[str, str] | None = None) -> list[str]:
+        """Entries of the lock file whose installed version differs or that are missing."""
+        try:
+            wanted = parse_pins(self.lock_file().read_text(encoding="utf-8"))
+            result = subprocess.run(
+                [str(uv), "pip", "freeze", "--python", str(python)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env, creationflags=_no_window(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if result.returncode != 0:
+            return []
+        installed = parse_pins(result.stdout)
+        return [f"{name}=={version}" for name, version in wanted.items() if installed.get(name) != version]
+
     def remove(self) -> None:
-        shutil.rmtree(self.env_dir, ignore_errors=True)
+        """Delete the managed environment and its download cache.
+
+        Only a folder that is nothing but the environment is deleted. The engine folder is chosen
+        by the user; if it also holds other files, removing it wholesale would take them with it.
+        """
+        env = self.env_dir
+        if env.is_dir() and any(env.iterdir()):
+            try:
+                same = env.resolve() in (Path.cwd().resolve(), Path.home().resolve())
+            except OSError:
+                same = False
+            if same or env.resolve() == Path(env.resolve().anchor):
+                raise UnsafeEnvironmentError(f"Refusing to delete {env.resolve()}: it is not a dedicated engine folder.")
+            foreign = self.foreign_entries()
+            if foreign:
+                raise UnsafeEnvironmentError(self._foreign_message(foreign, "delete"))
+            shutil.rmtree(env, ignore_errors=True)
         shutil.rmtree(self.cache_dir, ignore_errors=True)
 
 
-__all__ = ["EnvStatus", "EnvironmentManager", "LOCK_NAME", "PYTHON_VERSION", "TORCH_INDEX"]
+__all__ = ["EnvStatus", "EnvironmentManager", "LOCK_NAME", "MARKER_NAME", "PYTHON_VERSION", "TORCH_INDEX", "UnsafeEnvironmentError", "parse_pins"]

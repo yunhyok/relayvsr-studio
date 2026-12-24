@@ -7,6 +7,7 @@ size matches the server's Content-Length. ``huggingface_hub`` is used when impor
 
 from __future__ import annotations
 
+import http.client
 import os
 import time
 import urllib.error
@@ -117,7 +118,7 @@ def download_models(models_dir: str | Path, scale: int, progress: Progress | Non
                 break
             except InterruptedError:
                 raise
-            except (OSError, urllib.error.URLError) as error:
+            except (OSError, urllib.error.URLError, http.client.HTTPException) as error:  # incl. a connection cut mid-file
                 if attempt == 5:
                     raise
                 if progress:
