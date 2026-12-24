@@ -11,25 +11,31 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]  # the application ships for Windows; Linux is the fast check
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # Qt needs these even without a display (QT_QPA_PLATFORM=offscreen); ffmpeg is used by a few media tests.
+      # Qt needs these even without a display (QT_QPA_PLATFORM=offscreen).
       - name: System libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 ffmpeg
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
 
       - name: Install the engine packages at their pinned versions (CPU build of PyTorch)
+        shell: bash
         run: |
           grep -E '^(av|numpy|pillow|diffusers|accelerate|einops|safetensors|nvidia-ml-py)==' requirements/engine-cu128.txt > ci-requirements.txt
           cat ci-requirements.txt
-          pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install -r ci-requirements.txt pytest ruff "PySide6-Essentials>=6.7,<7"
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r ci-requirements.txt pytest ruff "PySide6-Essentials>=6.7,<7"
 
       - name: Lint
         run: ruff check .
@@ -37,4 +43,5 @@ jobs:
       - name: Unit tests (no GPU, no display)
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
         run: python -m pytest -q tests
